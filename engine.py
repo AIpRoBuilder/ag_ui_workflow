@@ -10,6 +10,7 @@ from pydaograph import CStatus, GPipeline, StdFutureCStatus
 
 from .events import WorkflowEventFactory
 from .graph import GraphSpec, merge_graphs
+from .loops import GRAPH_LOOP_TARGET, LoopPolicy, LoopPolicyBinding
 from .params import WorkflowParam
 from .pool import WorkflowPipelinePool
 from .streaming import to_sse_payload
@@ -30,6 +31,7 @@ class RunResult:
     code: int = 0
     failed_step: str = ""
     deltas: dict[str, list[str]] = field(default_factory=dict)
+    loop_iterations: dict[str, int] = field(default_factory=dict)  # loop key -> passes
 
 
 class _Run:
@@ -48,6 +50,7 @@ class _Run:
     def start(self, pool: WorkflowPipelinePool, request_id: str, inputs: dict[str, StepRunInput]) -> None:
         self.pipeline, self.param = self.lease.enter_context(pool.lease())
         self.param.request_id = request_id
+        self.param.reset_loop_progress()
         for step_id, value in inputs.items():
             self.param.provide_input(step_id, value)
         self.future = self.pipeline.asyncRun()
@@ -83,6 +86,7 @@ class _Run:
                 code=failure.getCode() if failure is not None else 0,
                 failed_step=param.failed_step,
                 deltas=dict(param.streamed_text_deltas),
+                loop_iterations=dict(param.loop_iterations),
             )
             self.reported = len(param.completed)
             return result
@@ -133,6 +137,11 @@ class WorkflowEngine:
         self._step_map: dict[str, StepMeta] = {step["id"]: step for step in self.steps_meta}
         self._events = WorkflowEventFactory()
 
+        self._loop_bindings: dict[str, LoopPolicyBinding] = dict(
+            graph.loop_bindings if graph else {}
+        )
+        self.loop_key = graph.loop_key if graph else GRAPH_LOOP_TARGET
+
         self._lock = Lock()  # guards _runs; each run has its own lock for its requests
         self._runs: dict[str, _Run] = {}
 
@@ -176,6 +185,7 @@ class WorkflowEngine:
         bridges: Mapping[str, Sequence[str]] | None = None,
         rename: Callable[[str, str], str] | None = None,
         loops: Mapping[str, int] | None = None,
+        loop_policies: Mapping[str, LoopPolicy] | None = None,
         graph_config_id: str | None = None,
         size: int | None = None,
     ) -> WorkflowEngine:
@@ -185,6 +195,11 @@ class WorkflowEngine:
         :meth:`from_graph_spec` or pass ``graph=...``. The merged engine gets a
         fresh pool built from the merged spec; the source engines and their pools
         are left unchanged. ``size`` defaults to the larger source pool size.
+
+        ``loop_bindings`` are taken from each engine before merging, so policies
+        redefined through :meth:`set_loop_policy` are carried into the merged
+        engine. ``loop_policies`` overrides the merged policies by final loop
+        key. Source engines remain independent.
 
         The returned engine owns its pool, so ``merged.close()`` without a
         ``request_id`` closes both its runs and that pool.
@@ -200,6 +215,11 @@ class WorkflowEngine:
             bridges=bridges,
             rename=rename,
             loops=loops,
+            loop_policies=loop_policies,
+            loop_bindings={
+                "left": left._loop_bindings,
+                "right": right._loop_bindings,
+            },
         )
         merged_id = (
             graph_config_id
@@ -212,6 +232,36 @@ class WorkflowEngine:
             graph_config_id=merged_id,
             size=merged_size,
         )
+
+    def step_loop_key(self, step_id: str) -> str:
+        """Return the loop key used by a step node."""
+        return step_id
+
+    def graph_loop_key(self) -> str:
+        """Return the loop key used by this engine's graph-level loop."""
+        return self.loop_key
+
+    def loop_policy(self, target: str) -> LoopPolicy | None:
+        """Current policy bound to ``target``, or ``None``."""
+        binding = self._loop_bindings.get(target)
+        return None if binding is None else binding.snapshot()[0]
+
+    def set_loop_policy(
+        self,
+        target: str,
+        policy: LoopPolicy | None,
+        *,
+        reset_progress: bool = True,
+    ) -> None:
+        """Redefine a loop policy for all pipelines built from this engine.
+
+        The pipeline elements hold the same binding objects, so this takes
+        effect on the next ``isHold`` evaluation. ``None`` disables the loop.
+        """
+        binding = self._loop_bindings.get(target)
+        if binding is None:
+            raise KeyError(f"no loop policy binding for target {target!r}")
+        binding.set(policy, reset_progress=reset_progress)
 
     def _normalize_steps_meta(self, steps_meta: Sequence[StepMeta]) -> list[StepMeta]:
         normalized_steps: list[StepMeta] = []

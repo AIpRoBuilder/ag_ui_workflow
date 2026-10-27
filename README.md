@@ -153,6 +153,46 @@ dependency order on every pass. `WorkflowStepNode` subclasses inside a looped si
 set `REPEATABLE = True`; they then rerun and overwrite their output each pass. Custom wait
 functions should call `param.can_run(..., repeat=self.REPEATABLE)`.
 
+For a conditional loop, bind a `LoopPolicy` to a step id or to the graph's `loop_key`
+instead of using a fixed `loop` count. The native `isHold` hook evaluates the policy
+after each pass; `stop_when` returning `True` ends the loop, and `max_iterations` is a
+hard cap:
+
+```python
+from ag_ui_workflow import LoopPolicy
+
+spec = GraphSpec.from_json(
+    graph_json,
+    node_classes,
+    steps_meta=steps_meta,
+    loop_policies={
+        "refine": LoopPolicy(
+            max_iterations=6,
+            stop_when=lambda ctx: ctx.state.get("done", False),
+        ),
+        # graph-level policy (materialized as WorkflowLoopRegion)
+        "review_graph": LoopPolicy(
+            max_iterations=4,
+            stop_when=lambda ctx: ctx.state.get("approved", False),
+        ),
+    },
+    loop_key="review_graph",
+)
+
+engine = WorkflowEngine.from_graph_spec(spec, graph_config_id="review")
+engine.set_loop_policy(
+    "refine",
+    LoopPolicy(max_iterations=10, stop_when=lambda ctx: ctx.state.get("done", False)),
+)
+```
+
+A step loop requires `REPEATABLE = True`. A graph-level policy requires native
+`loop=1` and is mutually exclusive with `loop > 1`. The engine updates the same
+`LoopPolicyBinding` held by the nodes/regions, so redefinition takes effect on the next
+`isHold` evaluation without rebuilding the pipeline. `RunResult.loop_iterations` reports
+the current per-target iteration counts. `WorkflowEngine.merge` carries the current
+bindings from both source engines into the merged engine.
+
 `GraphSpec.steps_meta` and `WorkflowEngine.steps_meta` use the `StepMeta` contract:
 `id` and `dependencies` are required; `title`, `prompt`, `repeatable`, and descriptor
 fields are optional. `WorkflowStepNode.step_meta()` is a convenience that also includes

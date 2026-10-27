@@ -4,6 +4,7 @@ from typing import Any, cast
 
 from pydaograph import CStatus, GNode
 
+from ...loops import LoopPolicyBinding, evaluate_loop
 from ...params import WORKFLOW_PARAM_KEY, WorkflowParam
 from ...tools import node_main_utility, node_subclass_implementation
 from ...workflow_types import StepMeta, StepRunOutput
@@ -30,6 +31,8 @@ class WorkflowStepNode(GNode):
     def __init__(self) -> None:
         super().__init__()
         self.setName(self.STEP_ID)
+        self._loop_binding: LoopPolicyBinding | None = None
+        self._loop_key = self.STEP_ID
         _apply_node_descriptor_attributes(self, self.DESCRIPTOR_PROMPT_FILE)
 
     def get_workflow_param(self) -> WorkflowParam:
@@ -38,6 +41,27 @@ class WorkflowStepNode(GNode):
         if not isinstance(param, WorkflowParam):
             raise RuntimeError("Workflow param is not attached to the pipeline")
         return param
+
+    def bind_loop_policy(
+        self,
+        binding: LoopPolicyBinding,
+        *,
+        loop_key: str | None = None,
+    ) -> None:
+        """Bind an engine-managed loop policy to this step instance."""
+        self._loop_binding = binding
+        self._loop_key = loop_key or self.STEP_ID
+
+    def isHold(self) -> bool:
+        binding = self._loop_binding
+        if binding is None or not self.REPEATABLE:
+            return False
+
+        param = self.get_workflow_param()
+        with param.condition:
+            if not param.can_run(self.STEP_ID, self.DEPENDENCIES, repeat=True):
+                return False
+        return evaluate_loop(param, binding, self._loop_key)
 
     def run(self) -> CStatus:
         param = self.get_workflow_param()

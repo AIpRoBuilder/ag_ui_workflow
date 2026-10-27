@@ -1,5 +1,13 @@
 from .engine import RunResult, WorkflowEngine
 from .graph import GraphSpec, merge_graphs, rebind_step_class
+from .loops import (
+    GRAPH_LOOP_TARGET,
+    LoopContext,
+    LoopPolicy,
+    LoopPolicyBinding,
+    WorkflowLoopRegion,
+    evaluate_loop,
+)
 from .nodes import (
     WorkflowFileNode,
     WorkflowStepNode,
@@ -20,7 +28,11 @@ from .workflow_types import (
 )
 
 __all__ = [
+    "GRAPH_LOOP_TARGET",
     "GraphSpec",
+    "LoopContext",
+    "LoopPolicy",
+    "LoopPolicyBinding",
     "RequiredStepMeta",
     "StepMeta",
     "StepMetaProvider",
@@ -32,10 +44,12 @@ __all__ = [
     "WorkflowEngine",
     "WorkflowParam",
     "WorkflowPipelinePool",
+    "WorkflowLoopRegion",
     "WorkflowServiceRecord",
     "WorkflowServiceRegistryCenter",
     "WorkflowStepNode",
     "WorkflowFileNode",
+    "evaluate_loop",
     "WorkflowStepDefinition",
     "workflow_service_registry",
     "event_to_dict",

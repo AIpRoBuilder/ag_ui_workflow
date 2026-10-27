@@ -37,6 +37,14 @@ class WorkflowParam(GParam):
         self.failure: CStatus | None = None
         self.finished = False
         self.run_status = CStatus()
+        self.loop_iterations: dict[str, int] = {}
+        self.loop_generations: dict[str, int] = {}
+
+    def reset_loop_progress(self) -> None:
+        """Clear loop progress at the start of a run; policies stay on elements."""
+        with self.condition:
+            self.loop_iterations.clear()
+            self.loop_generations.clear()
 
     @property
     def awaiting(self) -> list[str]:

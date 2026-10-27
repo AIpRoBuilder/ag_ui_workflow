@@ -16,6 +16,12 @@ from typing import Any, cast
 
 from pydaograph import GElement, GRegion
 
+from .loops import (
+    GRAPH_LOOP_TARGET,
+    LoopPolicy,
+    LoopPolicyBinding,
+    WorkflowLoopRegion,
+)
 from .workflow_types import StepMeta
 
 
@@ -40,19 +46,30 @@ class GraphSpec:
     collapsed into one native ``GRegion`` node whose group loop runs the
     internal DAG that many times. It is not a per-node loop.
 
+    ``loop_key`` identifies this graph's loop policy in ``WorkflowParam``.
+    ``loop_policies`` binds conditions to loop targets (a node id or
+    ``loop_key``); ``loop_bindings`` carries the mutable bindings shared with
+    :class:`WorkflowEngine`. A graph-level policy materializes a
+    ``WorkflowLoopRegion`` with native ``loop=1`` and is mutually exclusive with
+    ``loop > 1``.
+
     ``hidden_steps`` lists step ids nested inside wrapper nodes produced by
     :func:`merge_graphs`. It lets ``steps_meta`` keep real step ids while the
     wrapped nodes are no longer top-level. Callers normally leave it empty.
 
     Construction validates unique names, known dependencies, one factory per
-    node, metadata referencing real steps, and acyclic dependencies. Use
-    :meth:`from_json` to start from an existing graph JSON string.
+    node, metadata referencing real steps, loop targets, and acyclic
+    dependencies. Use :meth:`from_json` to start from an existing graph JSON
+    string.
     """
 
     nodes: list[dict[str, Any]]
     classes: Mapping[str, NodeFactory]
     steps_meta: list[StepMeta] = field(default_factory=list)
     loop: int = 1
+    loop_key: str = GRAPH_LOOP_TARGET
+    loop_policies: dict[str, LoopPolicy] = field(default_factory=dict)
+    loop_bindings: dict[str, LoopPolicyBinding] = field(default_factory=dict)
     hidden_steps: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
@@ -62,6 +79,20 @@ class GraphSpec:
         if isinstance(self.hidden_steps, (str, bytes, bytearray)):
             raise ValueError("hidden_steps must be an iterable of step ids, not a string")
         self.hidden_steps = set(self.hidden_steps)
+        if not isinstance(self.loop_key, str) or not self.loop_key.strip():
+            raise ValueError("loop_key must be a non-empty string")
+        self.loop_key = self.loop_key.strip()
+        self.loop_policies = dict(self.loop_policies)
+        bindings = dict(self.loop_bindings)
+        for key, policy in self.loop_policies.items():
+            bindings.setdefault(key, LoopPolicyBinding(policy))
+        self.loop_bindings = bindings
+        if not self.loop_policies:
+            self.loop_policies = {
+                key: policy
+                for key, binding in bindings.items()
+                if (policy := binding.snapshot()[0]) is not None
+            }
         _validate_spec(self)
 
     @classmethod
@@ -72,6 +103,9 @@ class GraphSpec:
         *,
         steps_meta: Iterable[StepMeta] = (),
         loop: int = 1,
+        loop_key: str = GRAPH_LOOP_TARGET,
+        loop_policies: Mapping[str, LoopPolicy] | None = None,
+        loop_bindings: Mapping[str, LoopPolicyBinding] | None = None,
     ) -> GraphSpec:
         """Build a spec from ``{"nodes": [...]}`` JSON text and its class map."""
         try:
@@ -85,23 +119,42 @@ class GraphSpec:
             classes=node_classes,
             steps_meta=list(steps_meta),
             loop=loop,
+            loop_key=loop_key,
+            loop_policies=dict(loop_policies or {}),
+            loop_bindings=dict(loop_bindings or {}),
         )
 
     def materialized_graph(self) -> tuple[list[dict[str, Any]], dict[str, NodeFactory]]:
         """Return the node list and class map pydaograph should build.
 
-        A graph with ``loop == 1`` is returned as-is. A looped graph is collapsed
-        into one ``GRegion`` node carrying the native loop count, so its whole
-        internal DAG executes that many times.
+        A graph with neither ``loop > 1`` nor a graph-level loop policy is
+        returned as-is. A fixed loop is collapsed into one ``GRegion`` node
+        carrying the native loop count. A graph-level policy is collapsed into
+        one ``WorkflowLoopRegion`` with native ``loop=1``.
         """
-        if self.loop == 1:
-            return [dict(node) for node in self.nodes], dict(self.classes)
+        graph_binding = self.loop_bindings.get(self.loop_key)
+        if self.loop == 1 and graph_binding is None:
+            return [dict(node) for node in self.nodes], self._bound_classes()
 
         wrapper = self._wrapper_name()
         names = {node["name"]: node["name"] for node in self.nodes}
+        if graph_binding is not None:
+            return (
+                [{"name": wrapper, "meta_type": "GRegion", "loop": 1}],
+                {
+                    wrapper: _region_factory(
+                        self,
+                        names,
+                        bindings=self.loop_bindings,
+                        loop_key=self.loop_key,
+                        loop_binding=graph_binding,
+                    )
+                },
+            )
+
         return (
             [{"name": wrapper, "meta_type": "GRegion", "loop": self.loop}],
-            {wrapper: _region_factory(self, names)},
+            {wrapper: _region_factory(self, names, bindings=self.loop_bindings)},
         )
 
     @property
@@ -115,6 +168,16 @@ class GraphSpec:
         """The class map matching :attr:`pipeline_json`."""
         return self.materialized_graph()[1]
 
+    def _bound_classes(self) -> dict[str, NodeFactory]:
+        classes = dict(self.classes)
+        for key, binding in self.loop_bindings.items():
+            if key == self.loop_key:
+                continue
+            factory = classes.get(key)
+            if factory is not None:
+                classes[key] = _bind_node_policy(factory, binding, key)
+        return classes
+
     def _wrapper_name(self) -> str:
         return _unique_name("__pipeline__", {node["name"] for node in self.nodes})
 
@@ -126,6 +189,8 @@ def merge_graphs(
     bridges: Mapping[str, Sequence[str]] | None = None,
     rename: Callable[[str, str], str] | None = None,
     loops: Mapping[str, int] | None = None,
+    loop_policies: Mapping[str, LoopPolicy] | None = None,
+    loop_bindings: Mapping[str, Mapping[str, LoopPolicyBinding]] | None = None,
 ) -> GraphSpec:
     """Combine ``left`` and ``right`` into one DAG and return the merged spec.
 
@@ -138,6 +203,11 @@ def merge_graphs(
     ``"right"`` keys. A looped side becomes one native ``GRegion`` node with
     pydaograph's group loop, so the whole side executes N times. Bridges
     involving a looped side attach to the wrapper node, at group granularity.
+
+    ``loop_policies`` overrides loop bindings in the merged graph. Keys are the
+    final merged loop keys (renamed step ids or wrapper node ids). ``loop_bindings``
+    optionally supplies the current bindings per side (``"left"`` / ``"right"``);
+    engines use this to carry runtime policy changes into a merged engine.
 
     ``rename`` is called as ``rename(side, name)`` with ``side`` either
     ``"left"`` or ``"right"``. It is required when the two graphs reuse a node
@@ -175,6 +245,16 @@ def merge_graphs(
     if right_loop > 1 and not right.nodes:
         raise ValueError("right loop requires at least one node")
 
+    override_bindings = loop_bindings or {}
+    left_bindings = dict(override_bindings.get("left", left.loop_bindings))
+    right_bindings = dict(override_bindings.get("right", right.loop_bindings))
+    left_graph_binding = left_bindings.get(left.loop_key)
+    right_graph_binding = right_bindings.get(right.loop_key)
+    if left_loop > 1 and left_graph_binding is not None:
+        raise ValueError("left: use either loops or a loop policy, not both")
+    if right_loop > 1 and right_graph_binding is not None:
+        raise ValueError("right: use either loops or a loop policy, not both")
+
     rename = rename or (lambda _side, name: name)
     name_map: dict[tuple[str, str], str] = {}
     taken: dict[str, tuple[str, str]] = {}
@@ -194,10 +274,12 @@ def merge_graphs(
             name_map[(side, original)] = merged_name
 
     used = set(taken)
-    left_wrapper = _unique_name("__left_pipeline__", used) if left_loop > 1 else None
+    left_wrapped = left_loop > 1 or left_graph_binding is not None
+    right_wrapped = right_loop > 1 or right_graph_binding is not None
+    left_wrapper = _unique_name("__left_pipeline__", used) if left_wrapped else None
     if left_wrapper is not None:
         used.add(left_wrapper)
-    right_wrapper = _unique_name("__right_pipeline__", used) if right_loop > 1 else None
+    right_wrapper = _unique_name("__right_pipeline__", used) if right_wrapped else None
     if right_wrapper is not None:
         used.add(right_wrapper)
 
@@ -208,6 +290,14 @@ def merge_graphs(
         # Metadata may reference a step nested inside a wrapper and therefore
         # absent from the top-level node map.
         return name_map.get((side, name), rename(side, name))
+
+    def clone_binding(side: str, binding: LoopPolicyBinding) -> LoopPolicyBinding:
+        policy = binding.snapshot()[0]
+        if policy is not None:
+            policy = policy.rebind(
+                {old: renamed_step(side, old) for old in policy.name_map}
+            )
+        return LoopPolicyBinding(policy)
 
     def left_dependency(name: str) -> str:
         return left_wrapper if left_wrapper is not None else mapped("left", name)
@@ -231,21 +321,49 @@ def merge_graphs(
 
     merged_nodes: list[dict[str, Any]] = []
     merged_classes: dict[str, NodeFactory] = {}
+    merged_bindings: dict[str, LoopPolicyBinding] = {}
     hidden_steps: set[str] = set()
 
-    for side, spec, loop, wrapper in (
-        ("left", left, left_loop, left_wrapper),
-        ("right", right, right_loop, right_wrapper),
+    for side, spec, loop, wrapper, side_bindings in (
+        ("left", left, left_loop, left_wrapper, left_bindings),
+        ("right", right, right_loop, right_wrapper, right_bindings),
     ):
         emitted_names = {node["name"]: mapped(side, node["name"]) for node in spec.nodes}
+        graph_binding = side_bindings.get(spec.loop_key)
+        child_bindings: dict[str, LoopPolicyBinding] = {}
 
-        if loop > 1:
+        for key, binding in side_bindings.items():
+            if key == spec.loop_key:
+                continue
+            merged_key = renamed_step(side, key)
+            if merged_key in merged_bindings:
+                raise ValueError(f"duplicate loop policy target: {merged_key!r}")
+            cloned = clone_binding(side, binding)
+            merged_bindings[merged_key] = cloned
+            child_bindings[key] = cloned
+
+        if loop > 1 or graph_binding is not None:
             assert wrapper is not None
-            merged_classes[wrapper] = _region_factory(spec, emitted_names)
+            merged_graph_binding = (
+                clone_binding(side, graph_binding)
+                if graph_binding is not None
+                else None
+            )
+            if merged_graph_binding is not None:
+                if wrapper in merged_bindings:
+                    raise ValueError(f"duplicate loop policy target: {wrapper!r}")
+                merged_bindings[wrapper] = merged_graph_binding
+            merged_classes[wrapper] = _region_factory(
+                spec,
+                emitted_names,
+                bindings=child_bindings,
+                loop_key=wrapper if merged_graph_binding is not None else None,
+                loop_binding=merged_graph_binding,
+            )
             wrapper_node: dict[str, Any] = {
                 "name": wrapper,
                 "meta_type": "GRegion",
-                "loop": loop,
+                "loop": 1 if merged_graph_binding is not None else loop,
             }
             if side == "right" and right_wrapper_dependencies:
                 wrapper_node["depends"] = right_wrapper_dependencies
@@ -305,11 +423,15 @@ def merge_graphs(
                 ]
             merged_meta.append(merged_entry)
 
+    for key, policy in (loop_policies or {}).items():
+        merged_bindings[key] = LoopPolicyBinding(policy)
+
     return GraphSpec(
         nodes=merged_nodes,
         classes=merged_classes,
         steps_meta=merged_meta,
         loop=1,
+        loop_bindings=merged_bindings,
         hidden_steps=hidden_steps,
     )
 
@@ -361,8 +483,31 @@ def _dedupe(values: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(values))
 
 
-def _region_factory(spec: GraphSpec, emitted_names: Mapping[str, str]) -> NodeFactory:
-    """Build one fresh ``GRegion`` containing fresh copies of ``spec``'s nodes."""
+def _bind_node_policy(
+    factory: NodeFactory,
+    binding: LoopPolicyBinding,
+    loop_key: str,
+) -> NodeFactory:
+    def create() -> GElement:
+        node = factory()
+        bind = getattr(node, "bind_loop_policy", None)
+        if bind is not None:
+            bind(binding, loop_key=loop_key)
+        return node
+
+    return create
+
+
+def _region_factory(
+    spec: GraphSpec,
+    emitted_names: Mapping[str, str],
+    *,
+    bindings: Mapping[str, LoopPolicyBinding] | None = None,
+    loop_key: str | None = None,
+    loop_binding: LoopPolicyBinding | None = None,
+) -> NodeFactory:
+    """Build one fresh group containing fresh copies of ``spec``'s nodes."""
+    binding_map = spec.loop_bindings if bindings is None else bindings
 
     def create() -> GElement:
         children: dict[str, GElement] = {}
@@ -371,6 +516,11 @@ def _region_factory(spec: GraphSpec, emitted_names: Mapping[str, str]) -> NodeFa
             child = spec.classes[original]()
             child.setName(emitted_names[original])
             child.setLoop(_node_loop(node))
+            binding = binding_map.get(original)
+            if binding is not None and original != spec.loop_key:
+                bind = getattr(child, "bind_loop_policy", None)
+                if bind is not None:
+                    bind(binding, loop_key=emitted_names[original])
             children[original] = child
 
         for node in spec.nodes:
@@ -379,7 +529,14 @@ def _region_factory(spec: GraphSpec, emitted_names: Mapping[str, str]) -> NodeFa
             if dependencies:
                 children[original].addDependGElements({children[dep] for dep in dependencies})
 
-        return GRegion(list(children.values()))
+        elements = list(children.values())
+        if loop_key is not None and loop_binding is not None:
+            return WorkflowLoopRegion(
+                elements,
+                loop_key=loop_key,
+                loop_binding=loop_binding,
+            )
+        return GRegion(elements)
 
     return create
 
@@ -451,6 +608,29 @@ def _validate_spec(spec: GraphSpec) -> None:
             raise ValueError("hidden_steps must contain non-empty step ids")
 
     known_steps = set(nodes) | set(spec.hidden_steps)
+
+    graph_binding = spec.loop_bindings.get(spec.loop_key)
+    if graph_binding is not None and spec.loop > 1:
+        raise ValueError("use either a fixed loop or a graph loop policy, not both")
+    if graph_binding is not None and spec.loop_key in nodes:
+        raise ValueError(
+            f"loop_key {spec.loop_key!r} conflicts with a graph node name"
+        )
+
+    for key, binding in spec.loop_bindings.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("loop policy targets must be non-empty strings")
+        if not isinstance(binding, LoopPolicyBinding):
+            raise ValueError(f"loop policy binding for {key!r} has the wrong type")
+        if key != spec.loop_key and key not in known_steps:
+            raise ValueError(
+                f"loop policy target {key!r} has no matching graph node or hidden step"
+            )
+        node = nodes.get(key)
+        if node is not None and _node_loop(node) > 1:
+            raise ValueError(
+                f"node {key!r} has a native loop > 1; use loop=1 with a policy"
+            )
 
     meta_ids: set[str] = set()
     for entry in spec.steps_meta:
