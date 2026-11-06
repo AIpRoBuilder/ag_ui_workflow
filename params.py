@@ -100,7 +100,9 @@ class WorkflowParam(GParam):
     def provide_input(self, step_id: str, value: StepRunInput) -> None:
         """Store input; only the subclass's wait function decides whether to proceed."""
         with self.condition:
-            if step_id in self.outputs:
+            # A repeatable step that asked again after a completed pass must accept a
+            # fresh answer even though its previous output is still in ``outputs``.
+            if step_id in self.outputs and self.states.get(step_id) != "awaiting_input":
                 return
             self.inputs[step_id] = value
             if self.states.get(step_id) == "awaiting_input":
