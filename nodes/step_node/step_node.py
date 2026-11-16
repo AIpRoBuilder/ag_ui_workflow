@@ -5,7 +5,7 @@ from typing import Any, cast
 from pydaograph import CStatus, GNode
 
 from ...loops import LoopPolicyBinding, evaluate_loop
-from ...params import WORKFLOW_PARAM_KEY, WorkflowParam
+from ...params import ACTIVE_WORKFLOW_PARAM, WORKFLOW_PARAM_KEY, WorkflowParam
 from ...tools import node_main_utility, node_subclass_implementation
 from ...workflow_types import StepMeta, StepRunOutput
 from .._shared import (
@@ -76,6 +76,7 @@ class WorkflowStepNode(GNode):
             for dep in self.DEPENDENCIES
             if dep in param.outputs
         }
+        token = ACTIVE_WORKFLOW_PARAM.set(param)
         try:
             output = self.process_input(
                 raw_input,
@@ -86,6 +87,8 @@ class WorkflowStepNode(GNode):
                 return param.fail(self.STEP_ID, f"step {self.STEP_ID} failed: process_input must return StepRunOutput")
         except Exception as exc:  # pragma: no cover
             return param.fail(self.STEP_ID, f"step {self.STEP_ID} failed: {exc}")
+        finally:
+            ACTIVE_WORKFLOW_PARAM.reset(token)
 
         param.complete(self.STEP_ID, output, self.card_payload(output))
         return CStatus()

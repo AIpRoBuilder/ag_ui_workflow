@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from threading import Condition
 from typing import Any, Iterable
 
@@ -9,6 +10,9 @@ from .workflow_types import StepRunInput, StepRunOutput
 
 
 WORKFLOW_PARAM_KEY = "workflow.request"
+ACTIVE_WORKFLOW_PARAM: ContextVar["WorkflowParam | None"] = ContextVar(
+    "active_workflow_param", default=None
+)
 
 
 class WorkflowParam(GParam):
@@ -32,6 +36,7 @@ class WorkflowParam(GParam):
         self.states: dict[str, str] = {}
         self.state: dict[str, Any] = {}
         self.streamed_text_deltas: dict[str, list[str]] = {}
+        self.events: list[tuple[str, str, Any]] = []
         self.completed: list[str] = []
         self.failed_step = ""
         self.failure: CStatus | None = None
@@ -72,7 +77,12 @@ class WorkflowParam(GParam):
     def set_state(self, step_id: str, state: str) -> None:
         """Report a step's state; wait functions use awaiting_input/running."""
         with self.condition:
+            previous = self.states.get(step_id)
             self.states[step_id] = state
+            if state == "running" and previous != "running":
+                self.events.append(("started", step_id, None))
+            elif state == "awaiting_input" and previous != "awaiting_input":
+                self.events.append(("awaiting_input", step_id, None))
             self.condition.notify_all()
 
     def complete(
@@ -87,6 +97,7 @@ class WorkflowParam(GParam):
             self.cards[step_id] = card
             self.states[step_id] = state
             self.completed.append(step_id)
+            self.events.append(("completed", step_id, (output, state)))
             self.condition.notify_all()
 
     def fail(self, step_id: str, message: str, code: int = 1001) -> CStatus:
@@ -94,6 +105,7 @@ class WorkflowParam(GParam):
             self.states[step_id] = "failed"
             self.failed_step = step_id
             self.failure = CStatus(code, message)
+            self.events.append(("failed", step_id, (message, code)))
             self.condition.notify_all()
             return self.failure
 

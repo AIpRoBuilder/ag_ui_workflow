@@ -211,6 +211,20 @@ class WaitFunctionTest(unittest.TestCase):
         self.assertIn("Hello, Ada!", completed)
         self.assertEqual(len(self.pipeline_calls), 1)
 
+    def test_sse_events_stream_upstream_step_before_downstream_blocks(self):
+        stream = self.engine.events("live-stream")
+        emitted = []
+        for chunk in stream:
+            emitted.append(chunk)
+            if '"stepId": "auto"' in chunk and '"step_card"' in chunk:
+                break
+        # AutoNode's step_card was yielded while CallbackNode is still paused!
+        self.assertTrue(any('"stepId": "auto"' in item for item in emitted))
+        self.assertEqual(self.engine.awaiting_input("live-stream"), "ask_name")
+        rest = "".join(stream)
+        self.assertIn("input_required", rest)
+        self.engine.close("live-stream")
+
     def test_cancel_and_reuse(self):
         self.engine.run("cancel")
         self.engine.close("cancel")

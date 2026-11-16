@@ -45,6 +45,7 @@ class _Run:
         self.future: StdFutureCStatus | None = None
         self.completion: Thread | None = None
         self.reported = 0
+        self.event_cursor = 0
         self.ended = False
 
     def start(self, pool: WorkflowPipelinePool, request_id: str, inputs: dict[str, StepRunInput]) -> None:
@@ -89,6 +90,7 @@ class _Run:
                 loop_iterations=dict(param.loop_iterations),
             )
             self.reported = len(param.completed)
+            self.event_cursor = len(param.events)
             return result
 
     def end(self) -> None:
@@ -351,17 +353,98 @@ class WorkflowEngine:
         *,
         resume: bool = False,
     ) -> Iterator[str]:
-        """``run`` as a stream of AG-UI events (server-sent event payloads)."""
+        """``run`` as a live stream of AG-UI events (server-sent event payloads).
+
+        Step start, card, and finish events are yielded incrementally as each step
+        executes on the native pipeline rather than buffered until the graph settles.
+        """
         yield to_sse_payload(self._events.start_event(self.graph_config_id, request_id))
-        result = self.run(request_id, inputs, resume=resume)
-        yield from self._step_events(result)
-        if result.awaiting is not None:
-            yield to_sse_payload(self._events.input_required_event(step=result.awaiting))
-        if result.status == "failed":
-            yield to_sse_payload(self._events.error_event(message=result.error, code=str(result.code)))
-        yield to_sse_payload(
-            self._events.finish_event(self.graph_config_id, request_id, result=self._finish_payload(result))
-        )
+        while True:
+            with self._lock:
+                run = self._runs.get(request_id)
+                if run is None:
+                    if resume:
+                        raise LookupError(f"no run exists for request {request_id}")
+                    run = self._runs[request_id] = _Run()
+            with run.lock:
+                if run.ended:
+                    continue
+                started_steps: set[str] = set()
+                terminal_ids = self._terminal_step_ids()
+                result: RunResult | None = None
+                try:
+                    if run.future is None:
+                        run.start(self.pool, request_id, inputs or {})
+                    else:
+                        for step_id, value in (inputs or {}).items():
+                            run.param.provide_input(step_id, value)
+                    param = run.param
+                    while True:
+                        with param.condition:
+                            param.condition.wait_for(
+                                lambda: len(param.events) > run.event_cursor or param.is_settled()
+                            )
+                            batch = param.events[run.event_cursor :]
+                            run.event_cursor = len(param.events)
+                            settled = param.is_settled()
+                            deltas_snapshot = {
+                                key: list(val) for key, val in param.streamed_text_deltas.items()
+                            }
+                        for kind, step_id, payload in batch:
+                            if kind == "started":
+                                if step_id not in started_steps:
+                                    started_steps.add(step_id)
+                                    yield to_sse_payload(
+                                        self._events.step_started_event(step_name=step_id)
+                                    )
+                            elif kind == "completed":
+                                output, state = payload
+                                if step_id not in started_steps:
+                                    yield to_sse_payload(
+                                        self._events.step_started_event(step_name=step_id)
+                                    )
+                                started_steps.discard(step_id)
+                                for event in self._events.message_events(
+                                    content=step_output_text(output),
+                                    deltas=deltas_snapshot.get(step_id),
+                                ):
+                                    yield to_sse_payload(event)
+                                yield to_sse_payload(
+                                    self._events.step_card_event(
+                                        step=self._step_map.get(
+                                            step_id, {"id": step_id, "dependencies": []}
+                                        ),
+                                        output=output,
+                                        state=state,
+                                        unlocked=True,
+                                        is_final=(step_id in terminal_ids),
+                                    )
+                                )
+                                yield to_sse_payload(
+                                    self._events.step_finished_event(step_name=step_id)
+                                )
+                        if settled:
+                            result = run.result(self._step_map)
+                            break
+                except BaseException:
+                    self._drop(request_id, run)
+                    raise
+                if result.status != "awaiting_input":
+                    self._drop(request_id, run)
+                if result.awaiting is not None:
+                    yield to_sse_payload(self._events.input_required_event(step=result.awaiting))
+                if result.status == "failed":
+                    yield to_sse_payload(
+                        self._events.error_event(message=result.error, code=str(result.code))
+                    )
+                yield to_sse_payload(
+                    self._events.finish_event(
+                        self.graph_config_id,
+                        request_id,
+                        result=self._finish_payload(result),
+                    )
+                )
+                return
 
     def close(self, request_id: str | None = None) -> None:
         """Abandon runs that wait for input (one request id, or all) and return their pipelines.
