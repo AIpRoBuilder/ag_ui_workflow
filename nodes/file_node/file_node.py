@@ -27,7 +27,7 @@ class _FileNodeMeta(type(GNode), ABCMeta):
 
 
 class WorkflowFileNode(GNode, metaclass=_FileNodeMeta):
-    """Abstract bytes-input node; subclasses own waiting, decoding, and storage."""
+    """Abstract file-mapping input node; subclasses own waiting, decoding, and storage."""
 
     INPUT_REQUIRED = True
     STEP_ID = ""
@@ -55,14 +55,31 @@ class WorkflowFileNode(GNode, metaclass=_FileNodeMeta):
             return CStatus()
 
         param.set_state(self.STEP_ID, "running")
-        file_bytes = param.inputs.get(self.STEP_ID)
-        if not isinstance(file_bytes, (bytes, bytearray)):
-            return param.fail(self.STEP_ID, f"step {self.STEP_ID} failed: file input must be bytes or bytearray")
+        raw_files = param.inputs.get(self.STEP_ID)
+        if not isinstance(raw_files, dict) or not raw_files:
+            return param.fail(
+                self.STEP_ID,
+                f"step {self.STEP_ID} failed: file input must be a non-empty dict[str, bytes | bytearray]",
+            )
+
+        files: dict[str, bytes] = {}
+        for file_name, file_bytes in raw_files.items():
+            if not isinstance(file_name, str) or not file_name.strip():
+                return param.fail(
+                    self.STEP_ID,
+                    f"step {self.STEP_ID} failed: file names must be non-empty strings",
+                )
+            if not isinstance(file_bytes, (bytes, bytearray)):
+                return param.fail(
+                    self.STEP_ID,
+                    f"step {self.STEP_ID} failed: file '{file_name}' content must be bytes or bytearray",
+                )
+            files[file_name] = file_bytes if type(file_bytes) is bytes else bytes(file_bytes)
 
         token = ACTIVE_WORKFLOW_PARAM.set(param)
         try:
             output = self.process_input(
-                bytes(file_bytes),
+                files,
                 {dep: param.outputs[dep] for dep in self.DEPENDENCIES},
                 param.state,
             )
@@ -93,11 +110,11 @@ class WorkflowFileNode(GNode, metaclass=_FileNodeMeta):
     @abstractmethod
     def process_input(
         self,
-        file_bytes: bytes,
+        files: dict[str, bytes],
         dependency_results: dict[str, StepRunOutput],
         session_state: dict[str, Any],
     ) -> StepRunOutput:
-        """Consume file bytes and return the subclass's card and derived data."""
+        """Consume a mapping of file names to file bytes and return the subclass's card and derived data."""
         raise NotImplementedError()
 
     @classmethod

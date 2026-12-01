@@ -322,11 +322,12 @@ when an upstream step did not finish.
 
 ## File bytes
 
-`WorkflowFileNode` is an abstract bytes-input node. Implement
-`process_input(file_bytes, dependency_results, session_state)` and return a `StepRunOutput`.
-The base accepts one `bytes` payload (or converts a `bytearray` to `bytes`), records the
-output, and reports errors. It does not install a wait function, parse upload formats,
-read paths, or choose/save to a local or remote storage backend.
+`WorkflowFileNode` is an abstract file-mapping input node. Implement
+`process_input(files, dependency_results, session_state)` and return a `StepRunOutput`.
+The base accepts a non-empty `dict[str, bytes | bytearray]` mapping file names to binary
+payloads (normalizing `bytearray` values to `bytes`), records the output, and reports
+errors. It does not install a wait function, parse upload formats, read paths, or
+choose/save to a local or remote storage backend.
 
 ```python
 from ag_ui_workflow import StepRunOutput, WorkflowEngine, WorkflowFileNode, WorkflowPipelinePool
@@ -334,32 +335,35 @@ from ag_ui_workflow import StepRunOutput, WorkflowEngine, WorkflowFileNode, Work
 
 class FileInfoNode(WorkflowFileNode):
     STEP_ID = "file"
-    TITLE = "Receive file"
+    TITLE = "Receive files"
 
-    def process_input(self, file_bytes, dependency_results, session_state):
-        session_state["file_bytes"] = file_bytes
+    def process_input(self, files, dependency_results, session_state):
+        session_state["files"] = files
+        total_bytes = sum(len(data) for data in files.values())
         return StepRunOutput(
-            card={"summary": f"Received {len(file_bytes)} bytes."},
-            derived={"byteSize": len(file_bytes)},
+            card={"summary": f"Received {len(files)} file(s) ({total_bytes} bytes)."},
+            derived={"fileNames": list(files), "byteSize": total_bytes},
         )
 
 
 with WorkflowPipelinePool(nodes=[FileInfoNode]) as pool:
     engine = WorkflowEngine(graph_config_id="file-demo", steps_meta=[FileInfoNode.step_meta()], pool=pool)
     try:
-        result = engine.run("file-1", {"file": b"\x00\xff\x89PNG"})
+        result = engine.run("file-1", {"file": {"image.png": b"\x00\xff\x89PNG"}})
         print(result.outputs["file"].derived["byteSize"])
     finally:
         engine.close()
 ```
 
 For interactive uploads, register a subclass-bound `wait_function` as described above;
-post bytes with `answer(request_id, file_bytes)` once it reports `"awaiting_input"`.
-Decode base64/JSON, read paths, or acquire bytes from a queue in that callback or in the
-caller, assigning the bytes to `param.inputs[STEP_ID]` before returning `True`.
+post a `{file_name: file_bytes}` mapping with `answer(request_id, files)` once it reports
+`"awaiting_input"`. Decode base64/JSON, read paths, or acquire bytes from a queue in that
+callback or in the caller, assigning the `dict[str, bytes]` mapping to
+`param.inputs[STEP_ID]` before returning `True`.
 See the [file-node descriptor example](nodes/file_node/descriptor_prompt.md).
-Empty bytes are valid; content/size validation belongs to the subclass. Without a wait
-callback, missing or nonbinary input fails rather than waiting automatically.
+Empty `b""` file contents are valid; content/size validation belongs to the subclass.
+Without a wait callback, missing input, an empty dict `{}`, blank/non-string file names,
+or nonbinary values fail rather than waiting automatically.
 
 Previous `save_files` and `build_step_output` overrides must be replaced with
 `process_input`; automatic storage and upload parsing have been removed. Keep binary

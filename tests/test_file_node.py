@@ -1,4 +1,4 @@
-"""Abstract file nodes receive bytes; subclasses own acquisition and storage policy."""
+"""Abstract file nodes receive {file_name: file_bytes} dicts; subclasses own acquisition and storage policy."""
 import base64
 import inspect
 import json
@@ -28,6 +28,17 @@ from ag_ui_workflow.tools import (  # noqa: E402
 )
 
 
+def _is_valid_files_dict(value) -> bool:
+    return (
+        isinstance(value, dict)
+        and bool(value)
+        and all(
+            isinstance(name, str) and bool(name.strip()) and isinstance(data, (bytes, bytearray))
+            for name, data in value.items()
+        )
+    )
+
+
 class SourceNode(WorkflowStepNode):
     STEP_ID = "source"
     INPUT_REQUIRED = False
@@ -39,7 +50,7 @@ class SourceNode(WorkflowStepNode):
 class ReceiveFileNode(WorkflowFileNode):
     STEP_ID = "file"
     TITLE = "Receive file"
-    PROMPT = "Provide file bytes."
+    PROMPT = "Provide files as {file_name: file_bytes}."
     DEPENDENCIES = ["source"]
     received = []
 
@@ -54,22 +65,31 @@ class ReceiveFileNode(WorkflowFileNode):
                 return True
             value = param.state.get("incoming", param.inputs.get(self.STEP_ID))
             # Transport-specific decoding is deliberately outside the base node.
-            if isinstance(value, dict) and isinstance(value.get("contentBase64"), str):
+            if (
+                isinstance(value, dict)
+                and isinstance(value.get("fileName"), str)
+                and isinstance(value.get("contentBase64"), str)
+            ):
                 try:
-                    value = base64.b64decode(value["contentBase64"], validate=True)
+                    value = {value["fileName"]: base64.b64decode(value["contentBase64"], validate=True)}
                 except ValueError:
                     value = None
-            ready = isinstance(value, (bytes, bytearray))
+            ready = _is_valid_files_dict(value)
             if ready:
                 param.inputs[self.STEP_ID] = value
             param.set_state(self.STEP_ID, "running" if ready else "awaiting_input")
             return ready
 
-    def process_input(self, file_bytes, dependency_results, session_state):
-        self.received.append((self.get_workflow_param().request_id, file_bytes))
+    def process_input(self, files, dependency_results, session_state):
+        self.received.append((self.get_workflow_param().request_id, files))
+        total_bytes = sum(len(data) for data in files.values())
         return StepRunOutput(
-            card={"summary": f"Received {len(file_bytes)} bytes."},
-            derived={"byteSize": len(file_bytes), "source": dependency_results["source"].derived["source"]},
+            card={"summary": f"Received {len(files)} file(s) ({total_bytes} bytes)."},
+            derived={
+                "fileNames": list(files),
+                "byteSize": total_bytes,
+                "source": dependency_results["source"].derived["source"],
+            },
         )
 
 
@@ -79,7 +99,12 @@ class FinishNode(WorkflowStepNode):
     INPUT_REQUIRED = False
 
     def process_input(self, user_input, dependency_results, session_state):
-        return StepRunOutput(derived={"byteSize": dependency_results["file"].derived["byteSize"]})
+        return StepRunOutput(
+            derived={
+                "fileNames": dependency_results["file"].derived["fileNames"],
+                "byteSize": dependency_results["file"].derived["byteSize"],
+            }
+        )
 
 
 class FileNodeContractTest(unittest.TestCase):
@@ -94,16 +119,17 @@ class FileNodeContractTest(unittest.TestCase):
                     cls()
         self.assertFalse(inspect.isabstract(ReceiveFileNode))
 
-    def test_bytes_are_part_of_the_engine_input_contract(self):
+    def test_dict_and_bytes_are_part_of_the_engine_input_contract(self):
         self.assertIn(bytes, get_args(StepRunInput))
         self.assertIn(bytearray, get_args(StepRunInput))
+        self.assertIn(dict[str, object].__origin__, [getattr(arg, "__origin__", arg) for arg in get_args(StepRunInput)])
 
-    def test_file_metadata_uses_the_packaged_bytes_descriptor(self):
+    def test_file_metadata_uses_the_packaged_files_descriptor(self):
         meta = ReceiveFileNode.step_meta()
         self.assertEqual(meta["id"], "file")
         self.assertEqual(meta["metaNodeKind"], "WorkflowFileNode")
         self.assertFalse(meta["repeatable"])
-        self.assertIn("process_input(file_bytes", meta["structure"])
+        self.assertIn("process_input(files", meta["structure"])
         self.assertIn("abstract", meta["metaDescription"])
 
     def test_processing_hook_is_exposed_to_node_tools(self):
@@ -133,37 +159,54 @@ class FileNodeRunTest(unittest.TestCase):
         self.owner.process_input.return_value = self.output
         self.owner.card_payload.return_value = self.output.card
 
-    def test_binary_payload_is_forwarded_unchanged_and_recorded(self):
+    def test_file_mapping_is_forwarded_and_recorded(self):
         data = b"\x00\xff\x80\x00"
-        self.param.inputs["file"] = data
+        raw_files = {"photo.bin": data, "notes.txt": b"hi"}
+        self.param.inputs["file"] = raw_files
         status = WorkflowFileNode.run(self.owner)
         self.assertTrue(status.isOK(), status.getInfo())
-        self.owner.process_input.assert_called_once_with(data, {}, self.param.state)
-        self.assertIs(self.owner.process_input.call_args.args[0], data)
+        self.owner.process_input.assert_called_once_with(raw_files, {}, self.param.state)
+        received = self.owner.process_input.call_args.args[0]
+        self.assertIsNot(received, raw_files)
+        self.assertIs(received["photo.bin"], data)
         self.assertIs(self.param.outputs["file"], self.output)
         self.assertEqual(self.param.cards["file"], self.output.card)
         self.assertEqual(self.param.states["file"], "completed")
 
-    def test_bytearray_is_converted_to_bytes(self):
-        self.param.inputs["file"] = bytearray(b"data")
+    def test_bytearray_values_are_converted_to_bytes(self):
+        self.param.inputs["file"] = {"sample.bin": bytearray(b"data")}
         self.assertTrue(WorkflowFileNode.run(self.owner).isOK())
-        data = self.owner.process_input.call_args.args[0]
-        self.assertIsInstance(data, bytes)
-        self.assertEqual(data, b"data")
+        files = self.owner.process_input.call_args.args[0]
+        self.assertEqual(files, {"sample.bin": b"data"})
+        self.assertIs(type(files["sample.bin"]), bytes)
 
-    def test_empty_file_is_a_valid_binary_input(self):
-        self.param.inputs["file"] = b""
+    def test_empty_file_bytes_entry_is_valid(self):
+        self.param.inputs["file"] = {"empty.bin": b""}
         self.assertTrue(WorkflowFileNode.run(self.owner).isOK())
-        self.owner.process_input.assert_called_once_with(b"", {}, self.param.state)
+        self.owner.process_input.assert_called_once_with({"empty.bin": b""}, {}, self.param.state)
 
-    def test_nonbinary_input_fails_without_parsing_or_processing(self):
-        for value in (None, "path/to/file", {"fileBytes": b"data"}, [b"data"], 42):
+    def test_invalid_inputs_fail_without_parsing_or_processing(self):
+        invalid_cases = (
+            (None, "dict"),
+            (b"raw bytes", "dict"),
+            ("path/to/file", "dict"),
+            ({}, "dict"),
+            ([b"data"], "dict"),
+            (42, "dict"),
+            ({1: b"data"}, "file names"),
+            ({"": b"data"}, "file names"),
+            ({"   ": b"data"}, "file names"),
+            ({"a.txt": "not bytes"}, "bytes"),
+            ({"a.txt": None}, "bytes"),
+            ({"a.txt": b"ok", "b.txt": 123}, "bytes"),
+        )
+        for value, expected_text in invalid_cases:
             with self.subTest(value=value):
                 self.param.clear()
                 self.param.inputs["file"] = value
                 status = WorkflowFileNode.run(self.owner)
                 self.assertFalse(status.isOK())
-                self.assertIn("bytes", status.getInfo())
+                self.assertIn(expected_text, status.getInfo())
                 self.assertEqual(self.param.failed_step, "file")
                 self.assertEqual(self.param.outputs, {})
         self.owner.process_input.assert_not_called()
@@ -178,10 +221,12 @@ class FileNodeRunTest(unittest.TestCase):
         dependency = StepRunOutput(derived={"source": "test"})
         self.owner.DEPENDENCIES = ["source"]
         self.param.outputs["source"] = dependency
-        self.param.inputs["file"] = b"data"
+        self.param.inputs["file"] = {"doc.bin": b"data"}
         self.param.state["metadata"] = "custom"
         self.assertTrue(WorkflowFileNode.run(self.owner).isOK())
-        self.owner.process_input.assert_called_once_with(b"data", {"source": dependency}, self.param.state)
+        self.owner.process_input.assert_called_once_with(
+            {"doc.bin": b"data"}, {"source": dependency}, self.param.state
+        )
 
     def test_completed_or_blocked_nodes_are_not_processed(self):
         self.owner.DEPENDENCIES = ["missing"]
@@ -192,13 +237,13 @@ class FileNodeRunTest(unittest.TestCase):
         self.owner.process_input.assert_not_called()
 
     def test_hook_errors_and_invalid_outputs_are_reported(self):
-        self.param.inputs["file"] = b"data"
+        self.param.inputs["file"] = {"doc.bin": b"data"}
         self.owner.process_input.side_effect = ValueError("invalid file header")
         status = WorkflowFileNode.run(self.owner)
         self.assertFalse(status.isOK())
         self.assertIn("invalid file header", status.getInfo())
         self.param.clear()
-        self.param.inputs["file"] = b"data"
+        self.param.inputs["file"] = {"doc.bin": b"data"}
         self.owner.process_input.side_effect = None
         self.owner.process_input.return_value = {}
         status = WorkflowFileNode.run(self.owner)
@@ -236,29 +281,32 @@ class FileNodeEngineTest(unittest.TestCase):
         self.engine.close()
         self.run_patch.stop()
 
-    def test_prefilled_bytes_reach_subclass_and_downstream_node(self):
-        data = b"\x00\xff\x89PNG\r\n"
-        result = self.engine.run("prefilled", {"file": data})
+    def test_prefilled_file_dict_reaches_subclass_and_downstream_node(self):
+        files = {"image.png": b"\x00\xff\x89PNG\r\n", "meta.txt": b"ok"}
+        result = self.engine.run("prefilled", {"file": files})
         self.assertEqual(result.status, "completed", result.error)
-        self.assertEqual(result.outputs["finish"].derived, {"byteSize": len(data)})
-        self.assertEqual(ReceiveFileNode.received, [("prefilled", data)])
+        self.assertEqual(
+            result.outputs["finish"].derived,
+            {"fileNames": ["image.png", "meta.txt"], "byteSize": sum(len(v) for v in files.values())},
+        )
+        self.assertEqual(ReceiveFileNode.received, [("prefilled", files)])
         self.assertEqual(len(self.native_runs), 1)
 
     def test_binary_input_produces_json_serializable_sse_output(self):
-        events = "".join(self.engine.events("events", {"file": b"\x00\xff"}))
-        self.assertIn("Received 2 bytes.", events)
+        events = "".join(self.engine.events("events", {"file": {"a.bin": b"\x00\xff"}}))
+        self.assertIn("Received 1 file(s) (2 bytes).", events)
         self.assertIn("RUN_FINISHED", events)
         self.assertNotIn("RUN_ERROR", events)
 
     def test_processing_failure_releases_the_pipeline_for_reuse(self):
         with patch.object(ReceiveFileNode, "process_input", side_effect=ValueError("invalid file header")):
-            result = self.engine.run("failed", {"file": b"bad header"})
+            result = self.engine.run("failed", {"file": {"bad.bin": b"bad header"}})
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.failed_step, "file")
         self.assertIn("invalid file header", result.error)
         self.assertNotIn("file", result.outputs)
         self.assertEqual(self.pool._active, 0)
-        result = self.engine.run("after-failure", {"file": b"valid bytes"})
+        result = self.engine.run("after-failure", {"file": {"good.bin": b"valid bytes"}})
         self.assertEqual(result.status, "completed", result.error)
 
     def test_custom_wait_and_invalid_retry_keep_the_same_future(self):
@@ -266,52 +314,57 @@ class FileNodeEngineTest(unittest.TestCase):
         self.assertEqual(result.status, "awaiting_input")
         self.assertEqual(result.awaiting["id"], "file")
         future = self.engine._runs["posted"].future
-        result = self.engine.answer("posted", "not bytes")
+        result = self.engine.answer("posted", "not a file dict")
         self.assertEqual(result.status, "awaiting_input")
         self.assertIs(self.engine._runs["posted"].future, future)
-        result = self.engine.answer("posted", b"uploaded")
+        result = self.engine.answer("posted", {"upload.bin": b"uploaded"})
         self.assertEqual(result.status, "completed", result.error)
-        self.assertEqual(ReceiveFileNode.received, [("posted", b"uploaded")])
+        self.assertEqual(ReceiveFileNode.received, [("posted", {"upload.bin": b"uploaded"})])
         self.assertEqual(len(self.native_runs), 1)
 
     def test_callback_can_decode_transport_input(self):
         data = b"\x00\xff\x01"
-        result = self.engine.run("encoded", {"file": {"contentBase64": base64.b64encode(data).decode("ascii")}})
+        payload = {"fileName": "encoded.bin", "contentBase64": base64.b64encode(data).decode("ascii")}
+        result = self.engine.run("encoded", {"file": payload})
         self.assertEqual(result.status, "completed", result.error)
-        self.assertEqual(ReceiveFileNode.received, [("encoded", data)])
+        self.assertEqual(ReceiveFileNode.received, [("encoded", {"encoded.bin": data})])
 
-    def test_callback_can_receive_bytes_from_a_custom_source(self):
+    def test_callback_can_receive_files_from_a_custom_source(self):
         self.assertEqual(self.engine.run("custom").status, "awaiting_input")
         param = self.engine._runs["custom"].param
         with param.condition:
-            param.state["incoming"] = b"queued bytes"
+            param.state["incoming"] = {"queued.bin": b"queued bytes"}
             self.assertTrue(param.condition.wait_for(lambda: param.finished, timeout=5))
         result = self.engine.run("custom", resume=True)
         self.assertEqual(result.status, "completed", result.error)
-        self.assertEqual(ReceiveFileNode.received, [("custom", b"queued bytes")])
+        self.assertEqual(ReceiveFileNode.received, [("custom", {"queued.bin": b"queued bytes"})])
 
-    def test_bytearray_and_empty_file_are_supported(self):
-        for request_id, value in (("mutable", bytearray(b"data")), ("empty", b"")):
+    def test_bytearray_and_empty_file_entry_are_supported(self):
+        for request_id, value, expected in (
+            ("mutable", {"m.bin": bytearray(b"data")}, {"m.bin": b"data"}),
+            ("empty", {"empty.bin": b""}, {"empty.bin": b""}),
+        ):
             result = self.engine.run(request_id, {"file": value})
             self.assertEqual(result.status, "completed", result.error)
-            self.assertEqual(ReceiveFileNode.received[-1], (request_id, bytes(value)))
-            self.assertIsInstance(ReceiveFileNode.received[-1][1], bytes)
+            self.assertEqual(ReceiveFileNode.received[-1], (request_id, expected))
+            for content in ReceiveFileNode.received[-1][1].values():
+                self.assertIs(type(content), bytes)
 
-    def test_concurrent_waiting_runs_keep_file_bytes_separate(self):
+    def test_concurrent_waiting_runs_keep_files_separate(self):
         for request_id in ("a", "b"):
             self.assertEqual(self.engine.run(request_id).status, "awaiting_input")
-        for request_id, data in (("b", b"second"), ("a", b"first")):
-            result = self.engine.answer(request_id, data)
+        for request_id, files in (("b", {"b.bin": b"second"}), ("a", {"a.bin": b"first"})):
+            result = self.engine.answer(request_id, files)
             self.assertEqual(result.status, "completed", result.error)
-            self.assertEqual(ReceiveFileNode.received[-1], (request_id, data))
+            self.assertEqual(ReceiveFileNode.received[-1], (request_id, files))
 
     def test_cancelled_input_wait_can_reuse_the_pooled_node(self):
         self.assertEqual(self.engine.run("cancel").status, "awaiting_input")
         self.engine.close("cancel")
         self.assertEqual(self.pool._active, 0)
-        result = self.engine.run("reuse", {"file": b"new file"})
+        result = self.engine.run("reuse", {"file": {"new.bin": b"new file"}})
         self.assertEqual(result.status, "completed", result.error)
-        self.assertEqual(ReceiveFileNode.received, [("reuse", b"new file")])
+        self.assertEqual(ReceiveFileNode.received, [("reuse", {"new.bin": b"new file"})])
 
 
 if __name__ == "__main__":
