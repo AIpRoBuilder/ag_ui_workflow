@@ -8,6 +8,7 @@ from typing import Any, Iterator, cast
 
 from pydaograph import CStatus, GPipeline, StdFutureCStatus
 
+from .actions import ActionBindingError, bind
 from .events import WorkflowEventFactory
 from .graph import GraphSpec, merge_graphs
 from .loops import GRAPH_LOOP_TARGET, LoopPolicy, LoopPolicyBinding
@@ -27,11 +28,24 @@ class RunResult:
     outputs: dict[str, StepRunOutput]  # every step completed so far
     states: dict[str, str]
     awaiting: StepMeta | None = None  # meta of the step the run waits on
+    action: dict[str, Any] | None = None  # bound action instance of the awaited step
     error: str = ""
     code: int = 0
     failed_step: str = ""
     deltas: dict[str, list[str]] = field(default_factory=dict)
     loop_iterations: dict[str, int] = field(default_factory=dict)  # loop key -> passes
+
+
+def _action_declaration(
+    steps: Mapping[str, StepMeta],
+    step_id: str,
+) -> dict[str, Any] | None:
+    """Return the ``ACTION`` declaration of ``step_id``, if it has one."""
+    step = steps.get(step_id)
+    if not step:
+        return None
+    action = step.get("action")
+    return action if isinstance(action, dict) else None
 
 
 class _Run:
@@ -48,12 +62,22 @@ class _Run:
         self.event_cursor = 0
         self.ended = False
 
-    def start(self, pool: WorkflowPipelinePool, request_id: str, inputs: dict[str, StepRunInput]) -> None:
+    def start(
+        self,
+        pool: WorkflowPipelinePool,
+        request_id: str,
+        inputs: dict[str, StepRunInput],
+        steps: Mapping[str, StepMeta],
+    ) -> None:
         self.pipeline, self.param = self.lease.enter_context(pool.lease())
         self.param.request_id = request_id
         self.param.reset_loop_progress()
         for step_id, value in inputs.items():
-            self.param.provide_input(step_id, value)
+            self.param.provide_input(
+                step_id,
+                value,
+                action=_action_declaration(steps, step_id),
+            )
         self.future = self.pipeline.asyncRun()
         # Native futures expose get()/wait(), not callbacks or done(). This watcher only reports completion.
         self.completion = Thread(target=self._finish, name=f"workflow-result-{request_id}", daemon=True)
@@ -66,11 +90,59 @@ class _Run:
             status = CStatus(-1, f"pipeline run failed: {exc}")
         self.param.finish(status)
 
-    def result(self, steps: dict[str, StepMeta]) -> RunResult:
+    def _ensure_bound_action(
+        self,
+        steps: Mapping[str, StepMeta],
+        context: Mapping[str, Any] | None,
+    ) -> None:
+        """Bind the awaited step's ``ACTION`` once so results and events can carry it.
+
+        Binding stays out of ``StepMeta``: that mapping is shared by every run, and
+        writing one request's ``action_id`` into it would leak across runs.
+        """
+        param = self.param
+        if param.finished or param.failure is not None:
+            return
+        awaiting = param.awaiting
+        if not awaiting:
+            return
+        step_id = awaiting[0]
+        template = _action_declaration(steps, step_id)
+        if template is None:
+            return
+        state = param.actions.get(step_id)
+        if state is not None and "arguments" in state:
+            return
+        attempt = 1 if state is None else int(state.get("attempt", 1))
+        try:
+            bound = bind(
+                template,
+                inputs=param.inputs,
+                outputs=param.outputs,
+                step_id=step_id,
+                request_id=param.request_id,
+                attempt=attempt,
+                context=context,
+            )
+        except ActionBindingError as exc:
+            param.fail(step_id, f"step {step_id} failed: {exc}")
+            return
+        if state is None:
+            param.actions[step_id] = bound
+            return
+        for key, value in bound.items():
+            state.setdefault(key, value)
+
+    def result(
+        self,
+        steps: dict[str, StepMeta],
+        context: Mapping[str, Any] | None = None,
+    ) -> RunResult:
         """Observe reported pauses or native completion; never invoke the wait function."""
         param = self.param
         with param.condition:
             param.condition.wait_for(param.is_settled)
+            self._ensure_bound_action(steps, context)
             failure = param.failure
             if failure is None and param.finished and not param.run_status.isOK():
                 failure = param.run_status
@@ -83,6 +155,7 @@ class _Run:
                 outputs=dict(param.outputs),
                 states=dict(param.states),
                 awaiting=steps.get(step_id, {"id": step_id, "dependencies": []}) if awaiting else None,
+                action=param.actions.get(step_id) if awaiting else None,
                 error=failure.getInfo() if failure is not None else "",
                 code=failure.getCode() if failure is not None else 0,
                 failed_step=param.failed_step,
@@ -301,6 +374,23 @@ class WorkflowEngine:
                 return next(iter(run.param.awaiting), None)
         return None
 
+    def awaiting_action(self, request_id: str) -> dict[str, Any] | None:
+        """Bound action instance the run of this request id waits on, if it declares one."""
+        with self._lock:
+            run = self._runs.get(request_id)
+        if run and run.param:
+            with run.param.condition:
+                step_id = next(iter(run.param.awaiting), None)
+                if step_id is None:
+                    return None
+                action = run.param.actions.get(step_id)
+                return dict(action) if action is not None else None
+        return None
+
+    def _action_context(self) -> dict[str, Any]:
+        """Run-context values for ``workflow.*`` and ``session.*`` argument references."""
+        return {"workflow.id": self.graph_config_id, "session.id": self.graph_config_id}
+
     def run(
         self,
         request_id: str,
@@ -327,11 +417,15 @@ class WorkflowEngine:
                     continue
                 try:
                     if run.future is None:
-                        run.start(self.pool, request_id, inputs or {})
+                        run.start(self.pool, request_id, inputs or {}, self._step_map)
                     else:
                         for step_id, value in (inputs or {}).items():
-                            run.param.provide_input(step_id, value)
-                    result = run.result(self._step_map)
+                            run.param.provide_input(
+                                step_id,
+                                value,
+                                action=_action_declaration(self._step_map, step_id),
+                            )
+                    result = run.result(self._step_map, self._action_context())
                 except BaseException:
                     self._drop(request_id, run)
                     raise
@@ -374,10 +468,14 @@ class WorkflowEngine:
                 result: RunResult | None = None
                 try:
                     if run.future is None:
-                        run.start(self.pool, request_id, inputs or {})
+                        run.start(self.pool, request_id, inputs or {}, self._step_map)
                     else:
                         for step_id, value in (inputs or {}).items():
-                            run.param.provide_input(step_id, value)
+                            run.param.provide_input(
+                                step_id,
+                                value,
+                                action=_action_declaration(self._step_map, step_id),
+                            )
                     param = run.param
                     while True:
                         with param.condition:
@@ -424,7 +522,7 @@ class WorkflowEngine:
                                     self._events.step_finished_event(step_name=step_id)
                                 )
                         if settled:
-                            result = run.result(self._step_map)
+                            result = run.result(self._step_map, self._action_context())
                             break
                 except BaseException:
                     self._drop(request_id, run)
@@ -432,7 +530,12 @@ class WorkflowEngine:
                 if result.status != "awaiting_input":
                     self._drop(request_id, run)
                 if result.awaiting is not None:
-                    yield to_sse_payload(self._events.input_required_event(step=result.awaiting))
+                    yield to_sse_payload(
+                        self._events.input_required_event(
+                            step=result.awaiting,
+                            action=result.action,
+                        )
+                    )
                 if result.status == "failed":
                     yield to_sse_payload(
                         self._events.error_event(message=result.error, code=str(result.code))
@@ -509,6 +612,8 @@ class WorkflowEngine:
         }
         if payload["isFinal"]:
             payload["final"] = result.outputs[last_step_id].derived
+        if result.action is not None:
+            payload["action"] = result.action
         if result.awaiting is not None:
-            payload["awaitingInput"] = result.awaiting["id"]
+            payload["awaitingInput"] = result.awaiting["id"]  # old key kept
         return payload

@@ -10,6 +10,9 @@ from ag_ui.core import InputContent, UserMessage
 UserInput = str | UserMessage | list[InputContent]
 StepRunInput = UserInput | bytes | bytearray | dict[str, Any] | list[Any] | None
 
+# Version of the host action protocol understood by this engine.
+ACTION_PROTOCOL_VERSION = 1
+
 
 class RequiredStepMeta(TypedDict):
     """Keys every engine step entry must provide."""
@@ -26,6 +29,10 @@ class StepMeta(RequiredStepMeta, total=False):
     descriptor fields are carried through for UI consumers but are not read by
     the engine. Minimal metadata such as ``{"id": ..., "dependencies": []}`` is
     valid.
+
+    ``action`` is the host action declaration copied from a node's ``ACTION``
+    class constant. It is a template only: it never carries ``action_id`` or
+    ``attempt``, and the engine never writes a bound instance back into it.
     """
 
     title: str
@@ -34,6 +41,9 @@ class StepMeta(RequiredStepMeta, total=False):
     metaNodeKind: str
     repeatable: bool
     branches: list[str]
+
+    # Host action declaration (protocol v1); bound per request at pause time.
+    action: dict[str, Any]
 
     # Optional descriptor payload produced by ``WorkflowStepNode.step_meta()``.
     metaDescription: str

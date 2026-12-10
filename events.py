@@ -71,12 +71,17 @@ class WorkflowEventFactory:
         }
         return CustomEvent(name="step_card", value=event_payload)
 
-    def input_required_event(self, *, step: StepMeta) -> CustomEvent:
-        return CustomEvent(
-            name="input_required",
-            value={
-                "stepId": step["id"],
-                "title": step.get("title", ""),
-                "prompt": step.get("prompt", ""),
-            },
-        )
+    def input_required_event(
+        self,
+        *,
+        step: StepMeta,
+        action: dict[str, Any] | None = None,
+    ) -> CustomEvent:
+        value: dict[str, Any] = {
+            "stepId": step["id"],
+            "title": step.get("title", ""),
+            "prompt": step.get("prompt", ""),
+        }
+        if action is not None:
+            value["action"] = action
+        return CustomEvent(name="input_required", value=value)

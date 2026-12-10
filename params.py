@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextvars import ContextVar
 from threading import Condition
 from typing import Any, Iterable
 
 from pydaograph import CStatus, GParam
 
+from .actions import action_id_for, evaluate_submission
 from .workflow_types import StepRunInput, StepRunOutput
 
 
@@ -13,6 +15,16 @@ WORKFLOW_PARAM_KEY = "workflow.request"
 ACTIVE_WORKFLOW_PARAM: ContextVar["WorkflowParam | None"] = ContextVar(
     "active_workflow_param", default=None
 )
+
+
+def _max_attempts(action: Mapping[str, Any]) -> int:
+    policy = action.get("policy")
+    if isinstance(policy, Mapping):
+        try:
+            return int(policy.get("max_attempts", 3))
+        except (TypeError, ValueError):
+            pass
+    return 3
 
 
 class WorkflowParam(GParam):
@@ -32,6 +44,7 @@ class WorkflowParam(GParam):
         self.request_id = ""
         self.inputs: dict[str, StepRunInput] = {}
         self.outputs: dict[str, StepRunOutput] = {}
+        self.actions: dict[str, dict[str, Any]] = {}
         self.cards: dict[str, dict[str, Any]] = {}
         self.states: dict[str, str] = {}
         self.state: dict[str, Any] = {}
@@ -109,17 +122,80 @@ class WorkflowParam(GParam):
             self.condition.notify_all()
             return self.failure
 
-    def provide_input(self, step_id: str, value: StepRunInput) -> None:
-        """Store input; only the subclass's wait function decides whether to proceed."""
+    def provide_input(
+        self,
+        step_id: str,
+        value: StepRunInput,
+        *,
+        action: Mapping[str, Any] | None = None,
+    ) -> str:
+        """Store input, or classify it when the step declares a host ``ACTION``.
+
+        Without ``action`` the behavior is unchanged and ``"stored"`` is returned.
+        With an ``action`` declaration the submission gets a disposition:
+
+        ``stored``
+            Terminal and valid; written to ``inputs`` and the step resumes.
+        ``absorbed``
+            Progress only (``queued``/``running``/``unknown``); nothing is written.
+        ``rejected``
+            Wrong/unknown ``action_id`` or an invalid terminal payload; findings are
+            recorded and a fresh ``action_id`` is issued for the next attempt.
+        ``replayed``
+            Same ``action_id`` and payload as the accepted submission; nothing re-runs.
+        ``exhausted``
+            ``policy.max_attempts`` reached; the step fails.
+        """
         with self.condition:
-            # A repeatable step that asked again after a completed pass must accept a
-            # fresh answer even though its previous output is still in ``outputs``.
-            if step_id in self.outputs and self.states.get(step_id) != "awaiting_input":
-                return
-            self.inputs[step_id] = value
+            if action is None:
+                # A repeatable step that asked again after a completed pass must accept a
+                # fresh answer even though its previous output is still in ``outputs``.
+                if step_id in self.outputs and self.states.get(step_id) != "awaiting_input":
+                    return "stored"
+                self.inputs[step_id] = value
+                if self.states.get(step_id) == "awaiting_input":
+                    self.states[step_id] = "running"  # wait for the callback to accept or ask again
+                self.condition.notify_all()
+                return "stored"
+
+            state = self.actions.setdefault(
+                step_id,
+                {
+                    "attempt": 1,
+                    "action_id": action_id_for(step_id, self.request_id, 1),
+                    "status": "awaiting",
+                    "findings": [],
+                },
+            )
+            verdict = evaluate_submission(action, value, state)
+
+            if verdict.kind == "absorbed":
+                state["progress"] = verdict.progress
+                state["resolution_required"] = verdict.resolution_required
+                self.condition.notify_all()
+                return "absorbed"
+            if verdict.kind == "replayed":
+                return "replayed"
+            if verdict.kind == "rejected":
+                state["findings"] = verdict.findings
+                max_attempts = _max_attempts(action)
+                if state["attempt"] >= max_attempts:
+                    self.fail(step_id, "host action attempts exhausted", code=2001)
+                    return "exhausted"
+                retired = state.setdefault("retired_action_ids", [])
+                retired.append(state["action_id"])
+                state["attempt"] += 1
+                state["action_id"] = action_id_for(step_id, self.request_id, state["attempt"])
+                self.condition.notify_all()
+                return "rejected"
+
+            state["status"] = "accepted"
+            state["digest"] = verdict.digest
+            self.inputs[step_id] = verdict.value
             if self.states.get(step_id) == "awaiting_input":
-                self.states[step_id] = "running"  # wait for the callback to accept or ask again
+                self.states[step_id] = "running"
             self.condition.notify_all()
+            return "stored"
 
     def is_settled(self) -> bool:
         """True when the run ended or every step that can still move waits for input.

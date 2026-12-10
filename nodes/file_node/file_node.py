@@ -123,7 +123,7 @@ class WorkflowFileNode(GNode, metaclass=_FileNodeMeta):
 
     @classmethod
     def step_meta(cls) -> StepMeta:
-        return cast(
+        meta = cast(
             StepMeta,
             {
                 "id": cls.STEP_ID,
@@ -136,3 +136,7 @@ class WorkflowFileNode(GNode, metaclass=_FileNodeMeta):
                 **_build_node_descriptor_meta(cls, cls.DESCRIPTOR_PROMPT_FILE),
             },
         )
+        action = getattr(cls, "ACTION", None)
+        if action:
+            meta["action"] = action
+        return meta

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ag-ui-workflow"
-version = "0.1.0"
+version = "0.2.0"
 description = "Workflow runtime components for AG UI pipelines."
 readme = "README.md"
 requires-python = ">=3.10,<4.0"
@@ -28,7 +28,7 @@ Repository = "https://github.com/AIpRoBuilder/ag_ui_worflow"
 
 [tool.poetry]
 name = "ag-ui-workflow"
-version = "0.1.0"
+version = "0.2.0"
 description = "Workflow runtime components for AG UI pipelines."
 license = "Apache-2.0"
 readme = "README.md"
