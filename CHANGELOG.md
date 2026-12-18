@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0
+
+Optional step tracing and seeded replay — additive and opt-in.
+
+- New `TRACE_PROTOCOL_VERSION` and `trace` module with `TraceSink`, `TraceContext`,
+  `StepTraceEvent` and `StateAccess`.
+- `WorkflowEngine(trace_sink=...)` (or `engine.trace_sink = sink`) records one trace
+  event per `WorkflowStepNode` / `WorkflowFileNode` execution: normalized input,
+  dependency outputs, output card/derived, digests, status, exception traceback,
+  timing, loop/attempt counters and `session_state` key access. Tracing is off by
+  default; AG-UI events are unchanged.
+- `WorkflowParam.configure_trace(...)` attaches the per-run trace context and upgrades
+  `param.state` to `TrackedSessionState` for top-level read/write/delete tracking.
+- New `seeded_outputs` argument on `WorkflowEngine.run` / `WorkflowEngine.events` and
+  `WorkflowParam.seed_outputs(...)`: recorded upstream outputs are marked complete so
+  only the downstream subgraph executes. Seeded steps are skipped even when
+  `REPEATABLE`, are excluded from `new_steps`, and rejected when resuming a run.
+
+No engine call without a trace sink or seeded outputs changes behavior.
+
 ## 0.2.0
 
 Host action protocol v1 — additive and opt-in.

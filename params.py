@@ -8,13 +8,42 @@ from typing import Any, Iterable
 from pydaograph import CStatus, GParam
 
 from .actions import action_id_for, evaluate_submission
+from .trace import TraceContext, TrackedSessionState, emit_seeded_trace
 from .workflow_types import StepRunInput, StepRunOutput
 
 
 WORKFLOW_PARAM_KEY = "workflow.request"
+SeededOutput = StepRunOutput | Mapping[str, Any]
+SeededOutputs = Mapping[str, SeededOutput]
 ACTIVE_WORKFLOW_PARAM: ContextVar["WorkflowParam | None"] = ContextVar(
     "active_workflow_param", default=None
 )
+
+
+def _coerce_seeded_output(step_id: str, value: Any) -> StepRunOutput:
+    if isinstance(value, StepRunOutput):
+        return value
+    if isinstance(value, Mapping):
+        if "card" not in value and "derived" not in value:
+            raise TypeError(
+                f"seeded output for step {step_id!r} must be a StepRunOutput or a mapping "
+                "with 'card' and/or 'derived'"
+            )
+        card = value.get("card")
+        derived = value.get("derived")
+    elif hasattr(value, "card") and hasattr(value, "derived"):
+        card = value.card
+        derived = value.derived
+    else:
+        raise TypeError(
+            f"seeded output for step {step_id!r} must be a StepRunOutput or a mapping "
+            "with 'card' and/or 'derived'"
+        )
+    card = {} if card is None else card
+    derived = {} if derived is None else derived
+    if not isinstance(card, Mapping) or not isinstance(derived, Mapping):
+        raise TypeError(f"seeded output for step {step_id!r} must use dict card and derived")
+    return StepRunOutput(card=dict(card), derived=dict(derived))
 
 
 def _max_attempts(action: Mapping[str, Any]) -> int:
@@ -51,12 +80,76 @@ class WorkflowParam(GParam):
         self.streamed_text_deltas: dict[str, list[str]] = {}
         self.events: list[tuple[str, str, Any]] = []
         self.completed: list[str] = []
+        self.seeded: set[str] = set()
+        self._seeded_traced: set[str] = set()
+        self.trace: TraceContext | None = None
         self.failed_step = ""
         self.failure: CStatus | None = None
         self.finished = False
         self.run_status = CStatus()
         self.loop_iterations: dict[str, int] = {}
         self.loop_generations: dict[str, int] = {}
+
+    def configure_trace(self, context: TraceContext | None) -> None:
+        """Attach the per-run trace context, or clear it with ``None``.
+
+        Tracing stays off unless a context is configured. When a context is
+        attached, ``state`` is upgraded to :class:`TrackedSessionState` so the
+        traced step can report top-level key reads, writes and deletes.
+        """
+        if context is not None:
+            if not isinstance(context, TraceContext):
+                raise TypeError("trace context must be a TraceContext or None")
+            if not callable(getattr(context.sink, "record_step", None)):
+                raise TypeError("trace sink must provide a record_step(event) method")
+        with self.condition:
+            self.trace = context
+            if context is not None and not isinstance(self.state, TrackedSessionState):
+                self.state = TrackedSessionState(self.state)
+        if context is not None:
+            self._emit_pending_seeded_trace()
+
+    def is_seeded(self, step_id: str) -> bool:
+        """True when ``step_id`` was pre-completed from ``seeded_outputs``."""
+        return step_id in self.seeded
+
+    def seed_outputs(self, seeded_outputs: SeededOutputs) -> None:
+        """Mark steps as already complete so a replay runs only their downstream subgraph.
+
+        Each value is a :class:`StepRunOutput` or a mapping with ``card`` and/or
+        ``derived``. Seeded steps are visible in ``outputs``, ``cards`` and
+        ``states`` and satisfy dependency checks, but are not appended to
+        ``completed`` and are never executed by their node.
+        """
+        if not isinstance(seeded_outputs, Mapping):
+            raise TypeError("seeded_outputs must be a mapping of step id to StepRunOutput")
+        normalized: dict[str, StepRunOutput] = {}
+        for step_id, value in seeded_outputs.items():
+            if not isinstance(step_id, str) or not step_id.strip():
+                raise ValueError("seeded step ids must be non-empty strings")
+            normalized[step_id] = _coerce_seeded_output(step_id, value)
+        with self.condition:
+            for step_id, output in normalized.items():
+                self.outputs[step_id] = output
+                self.cards[step_id] = output.card
+                self.states[step_id] = "completed"
+                self.seeded.add(step_id)
+            self.condition.notify_all()
+        self._emit_pending_seeded_trace()
+
+    def _emit_pending_seeded_trace(self) -> None:
+        """Emit seeded trace events once a trace context is available."""
+        if self.trace is None:
+            return
+        with self.condition:
+            pending = [
+                (step_id, output)
+                for step_id, output in self.outputs.items()
+                if step_id in self.seeded and step_id not in self._seeded_traced
+            ]
+            self._seeded_traced.update(step_id for step_id, _ in pending)
+        for step_id, output in pending:
+            emit_seeded_trace(self, step_id, output)
 
     def reset_loop_progress(self) -> None:
         """Clear loop progress at the start of a run; policies stay on elements."""
@@ -81,8 +174,11 @@ class WorkflowParam(GParam):
 
         Native graph loops re-enter a step without clearing ``outputs``.
         Repeatable steps pass ``repeat=True`` so each pass executes again and
-        overwrites its output.
+        overwrites its output. A seeded step (``seed_outputs``) never runs, even
+        when ``repeat=True``, so replay does not re-execute recorded ancestors.
         """
+        if step_id in self.seeded:
+            return False
         if not repeat and step_id in self.outputs:
             return False
         return all(dep in self.outputs for dep in dependencies)

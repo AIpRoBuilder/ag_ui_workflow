@@ -7,6 +7,7 @@ from pydaograph import CStatus, GNode
 from ...loops import LoopPolicyBinding, evaluate_loop
 from ...params import ACTIVE_WORKFLOW_PARAM, WORKFLOW_PARAM_KEY, WorkflowParam
 from ...tools import node_main_utility, node_subclass_implementation
+from ...trace import trace_step
 from ...workflow_types import StepMeta, StepRunOutput
 from .._shared import (
     _apply_node_descriptor_attributes,
@@ -78,20 +79,30 @@ class WorkflowStepNode(GNode):
         }
         token = ACTIVE_WORKFLOW_PARAM.set(param)
         try:
-            output = self.process_input(
-                raw_input,
-                dependency_results,
-                param.state,
-            )
-            if not isinstance(output, StepRunOutput):
-                return param.fail(self.STEP_ID, f"step {self.STEP_ID} failed: process_input must return StepRunOutput")
+            with trace_step(
+                param,
+                step_id=self.STEP_ID,
+                node_kind=self.meta_node_kind(),
+                node_class=type(self).__name__,
+                step_input=raw_input,
+                dependencies=dependency_results,
+            ) as traced:
+                output = self.process_input(
+                    raw_input,
+                    dependency_results,
+                    param.state,
+                )
+                if not isinstance(output, StepRunOutput):
+                    message = f"step {self.STEP_ID} failed: process_input must return StepRunOutput"
+                    traced.fail(message)
+                    return param.fail(self.STEP_ID, message)
+                param.complete(self.STEP_ID, output, self.card_payload(output))
+                traced.succeed(output)
+                return CStatus()
         except Exception as exc:  # pragma: no cover
             return param.fail(self.STEP_ID, f"step {self.STEP_ID} failed: {exc}")
         finally:
             ACTIVE_WORKFLOW_PARAM.reset(token)
-
-        param.complete(self.STEP_ID, output, self.card_payload(output))
-        return CStatus()
 
     def _set_state(self, state: str) -> None:
         self.get_workflow_param().set_state(self.STEP_ID, state)

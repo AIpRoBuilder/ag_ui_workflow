@@ -7,6 +7,7 @@ from pydaograph import CStatus, GNode
 
 from ...params import ACTIVE_WORKFLOW_PARAM, WORKFLOW_PARAM_KEY, WorkflowParam
 from ...tools import node_main_utility, node_subclass_implementation
+from ...trace import trace_step
 from ...workflow_types import StepMeta, StepRunOutput
 from .._shared import (
     _apply_node_descriptor_attributes,
@@ -56,42 +57,52 @@ class WorkflowFileNode(GNode, metaclass=_FileNodeMeta):
 
         param.set_state(self.STEP_ID, "running")
         raw_files = param.inputs.get(self.STEP_ID)
-        if not isinstance(raw_files, dict) or not raw_files:
-            return param.fail(
-                self.STEP_ID,
-                f"step {self.STEP_ID} failed: file input must be a non-empty dict[str, bytes | bytearray]",
-            )
-
-        files: dict[str, bytes] = {}
-        for file_name, file_bytes in raw_files.items():
-            if not isinstance(file_name, str) or not file_name.strip():
-                return param.fail(
-                    self.STEP_ID,
-                    f"step {self.STEP_ID} failed: file names must be non-empty strings",
-                )
-            if not isinstance(file_bytes, (bytes, bytearray)):
-                return param.fail(
-                    self.STEP_ID,
-                    f"step {self.STEP_ID} failed: file '{file_name}' content must be bytes or bytearray",
-                )
-            files[file_name] = file_bytes if type(file_bytes) is bytes else bytes(file_bytes)
-
+        dependency_results = {dep: param.outputs[dep] for dep in self.DEPENDENCIES}
         token = ACTIVE_WORKFLOW_PARAM.set(param)
         try:
-            output = self.process_input(
-                files,
-                {dep: param.outputs[dep] for dep in self.DEPENDENCIES},
-                param.state,
-            )
-            if not isinstance(output, StepRunOutput):
-                return param.fail(self.STEP_ID, f"step {self.STEP_ID} failed: process_input must return StepRunOutput")
+            with trace_step(
+                param,
+                step_id=self.STEP_ID,
+                node_kind=self.meta_node_kind(),
+                node_class=type(self).__name__,
+                step_input=raw_files,
+                dependencies=dependency_results,
+            ) as traced:
+                if not isinstance(raw_files, dict) or not raw_files:
+                    message = (
+                        f"step {self.STEP_ID} failed: file input must be a non-empty "
+                        "dict[str, bytes | bytearray]"
+                    )
+                    traced.fail(message)
+                    return param.fail(self.STEP_ID, message)
+
+                files: dict[str, bytes] = {}
+                for file_name, file_bytes in raw_files.items():
+                    if not isinstance(file_name, str) or not file_name.strip():
+                        message = f"step {self.STEP_ID} failed: file names must be non-empty strings"
+                        traced.fail(message)
+                        return param.fail(self.STEP_ID, message)
+                    if not isinstance(file_bytes, (bytes, bytearray)):
+                        message = (
+                            f"step {self.STEP_ID} failed: file '{file_name}' content must be "
+                            "bytes or bytearray"
+                        )
+                        traced.fail(message)
+                        return param.fail(self.STEP_ID, message)
+                    files[file_name] = file_bytes if type(file_bytes) is bytes else bytes(file_bytes)
+
+                output = self.process_input(files, dependency_results, param.state)
+                if not isinstance(output, StepRunOutput):
+                    message = f"step {self.STEP_ID} failed: process_input must return StepRunOutput"
+                    traced.fail(message)
+                    return param.fail(self.STEP_ID, message)
+                param.complete(self.STEP_ID, output, self.card_payload(output))
+                traced.succeed(output)
+                return CStatus()
         except Exception as exc:
             return param.fail(self.STEP_ID, f"step {self.STEP_ID} failed: {exc}")
         finally:
             ACTIVE_WORKFLOW_PARAM.reset(token)
-
-        param.complete(self.STEP_ID, output, self.card_payload(output))
-        return CStatus()
 
     def card_payload(self, output: StepRunOutput) -> dict[str, Any]:
         return output.card

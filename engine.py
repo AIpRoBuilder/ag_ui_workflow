@@ -12,9 +12,10 @@ from .actions import ActionBindingError, bind
 from .events import WorkflowEventFactory
 from .graph import GraphSpec, merge_graphs
 from .loops import GRAPH_LOOP_TARGET, LoopPolicy, LoopPolicyBinding
-from .params import WorkflowParam
+from .params import SeededOutputs, WorkflowParam
 from .pool import WorkflowPipelinePool
 from .streaming import to_sse_payload
+from .trace import TraceContext, TraceSink, TrackedSessionState
 from .workflow_types import StepMeta, StepRunInput, StepRunOutput, step_output_text
 
 
@@ -68,10 +69,25 @@ class _Run:
         request_id: str,
         inputs: dict[str, StepRunInput],
         steps: Mapping[str, StepMeta],
+        *,
+        seeded_outputs: SeededOutputs | None = None,
+        trace_sink: TraceSink | None = None,
+        workflow_id: str = "",
     ) -> None:
         self.pipeline, self.param = self.lease.enter_context(pool.lease())
         self.param.request_id = request_id
         self.param.reset_loop_progress()
+        if trace_sink is not None:
+            self.param.configure_trace(
+                TraceContext(sink=trace_sink, workflow_id=workflow_id, trace_id=request_id)
+            )
+        elif isinstance(self.param.trace, TraceContext) and not isinstance(
+            self.param.state, TrackedSessionState
+        ):
+            # A custom pool lease may attach the trace context before the run starts.
+            self.param.configure_trace(self.param.trace)
+        if seeded_outputs is not None:
+            self.param.seed_outputs(seeded_outputs)
         for step_id, value in inputs.items():
             self.param.provide_input(
                 step_id,
@@ -193,6 +209,11 @@ class WorkflowEngine:
     ``graph`` retains the :class:`GraphSpec` this engine was built from. It is required for
     :meth:`merge`; use :meth:`from_graph_spec` to create a mergeable engine. ``owns_pool``
     marks a pool created by the engine, which :meth:`close` releases with the engine.
+
+    ``trace_sink`` optionally receives one ``StepTraceEvent`` per step execution through the
+    per-run trace context on ``WorkflowParam``. It defaults to ``None``: tracing stays off
+    and node behavior is unchanged. ``run`` and ``events`` accept ``seeded_outputs`` on a
+    fresh run to skip recorded upstream steps and execute only their downstream subgraph.
     """
 
     def __init__(
@@ -203,11 +224,15 @@ class WorkflowEngine:
         pool: WorkflowPipelinePool,
         graph: GraphSpec | None = None,
         owns_pool: bool = False,
+        trace_sink: TraceSink | None = None,
     ) -> None:
+        if trace_sink is not None and not callable(getattr(trace_sink, "record_step", None)):
+            raise TypeError("trace_sink must provide a record_step(event) method")
         self.graph_config_id = graph_config_id
         self.pool = pool
         self.graph = graph
         self._owns_pool = owns_pool
+        self.trace_sink: TraceSink | None = trace_sink
         self.steps_meta = self._normalize_steps_meta(steps_meta or [])
         self._step_map: dict[str, StepMeta] = {step["id"]: step for step in self.steps_meta}
         self._events = WorkflowEventFactory()
@@ -397,12 +422,17 @@ class WorkflowEngine:
         inputs: dict[str, StepRunInput] | None = None,
         *,
         resume: bool = False,
+        seeded_outputs: SeededOutputs | None = None,
     ) -> RunResult:
         """Start the run of ``request_id``, or continue it, feeding ``inputs`` by step id.
 
         With ``resume`` a run must already exist, otherwise ``LookupError`` is raised.
         A user wait function reports ``awaiting_input`` through ``param.set_state`` if this
         call should return while paused. Inputs are not validated or interpreted here.
+
+        ``seeded_outputs`` maps step ids to recorded outputs for a fresh run: those
+        steps are treated as already complete, so only their downstream subgraph
+        executes. Passing it for an existing run raises ``ValueError``.
         """
         while True:
             with self._lock:
@@ -415,9 +445,19 @@ class WorkflowEngine:
             with run.lock:
                 if run.ended:
                     continue
+                if run.future is not None and seeded_outputs is not None:
+                    raise ValueError("seeded_outputs can only be provided when a run starts")
                 try:
                     if run.future is None:
-                        run.start(self.pool, request_id, inputs or {}, self._step_map)
+                        run.start(
+                            self.pool,
+                            request_id,
+                            inputs or {},
+                            self._step_map,
+                            seeded_outputs=seeded_outputs,
+                            trace_sink=self.trace_sink,
+                            workflow_id=self.graph_config_id,
+                        )
                     else:
                         for step_id, value in (inputs or {}).items():
                             run.param.provide_input(
@@ -446,11 +486,13 @@ class WorkflowEngine:
         inputs: dict[str, StepRunInput] | None = None,
         *,
         resume: bool = False,
+        seeded_outputs: SeededOutputs | None = None,
     ) -> Iterator[str]:
         """``run`` as a live stream of AG-UI events (server-sent event payloads).
 
         Step start, card, and finish events are yielded incrementally as each step
         executes on the native pipeline rather than buffered until the graph settles.
+        ``seeded_outputs`` follows the same start-only rule as :meth:`run`.
         """
         yield to_sse_payload(self._events.start_event(self.graph_config_id, request_id))
         while True:
@@ -463,12 +505,22 @@ class WorkflowEngine:
             with run.lock:
                 if run.ended:
                     continue
+                if run.future is not None and seeded_outputs is not None:
+                    raise ValueError("seeded_outputs can only be provided when a run starts")
                 started_steps: set[str] = set()
                 terminal_ids = self._terminal_step_ids()
                 result: RunResult | None = None
                 try:
                     if run.future is None:
-                        run.start(self.pool, request_id, inputs or {}, self._step_map)
+                        run.start(
+                            self.pool,
+                            request_id,
+                            inputs or {},
+                            self._step_map,
+                            seeded_outputs=seeded_outputs,
+                            trace_sink=self.trace_sink,
+                            workflow_id=self.graph_config_id,
+                        )
                     else:
                         for step_id, value in (inputs or {}).items():
                             run.param.provide_input(

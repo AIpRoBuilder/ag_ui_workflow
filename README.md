@@ -370,6 +370,74 @@ Previous `save_files` and `build_step_output` overrides must be replaced with
 data in `session_state` when later nodes need it, and return JSON-serializable card/derived
 metadata for AG-UI events. No global node registration or cloning is supported.
 
+## Step trace and seeded replay
+
+`ag_ui_workflow` exposes two opt-in observation/replay hooks for external diagnosis and
+evaluation. Neither changes AG-UI SSE events.
+
+### TraceSink
+
+Set `trace_sink` on a `WorkflowEngine` (or pass it to the constructor) to receive one
+`StepTraceEvent` per step execution. Probe the capability with
+`from ag_ui_workflow import TRACE_PROTOCOL_VERSION` (an older engine has no such export);
+without a sink, no trace context is attached and `param.state` stays a plain `dict`.
+
+```python
+from ag_ui_workflow import TRACE_PROTOCOL_VERSION, WorkflowEngine
+
+assert TRACE_PROTOCOL_VERSION >= 1  # 0 or ImportError means the engine predates traces
+
+
+class JsonlSink:
+    def record_step(self, event):
+        print(event.to_dict())
+
+
+engine = WorkflowEngine(
+    graph_config_id="demo",
+    steps_meta=[node.step_meta() for node in nodes],
+    pool=pool,
+    trace_sink=JsonlSink(),
+)
+result = engine.run("req-1")
+```
+
+A `StepTraceEvent` records the workflow/run/step ids, normalized input and digest,
+dependency outputs with digests, `StepRunOutput.card`/`derived` and digest, status
+(`completed`, `failed` or `seeded`), exception type/message/traceback, timing
+(`started_at`, `finished_at`, `duration_ms`), loop/attempt counters, and
+`session_state` key access. `event.to_dict()` returns a JSON-serializable payload where
+binary values become `{"$bytes": {"sha256": ..., "size": ...}}` references; use the live
+`event.input`, `event.dependencies` and `event.output` for blob storage. Sinks may be
+called from concurrent step threads and their errors are ignored so tracing never fails a
+run.
+
+When tracing is enabled, `param.state` is upgraded to a `TrackedSessionState` (a `dict`
+subclass) that reports top-level key reads, writes, deletes and before/after key sets for
+the active step. Mutations inside nested values are not tracked separately; the parent
+key is reported as read.
+
+### Seeded outputs / downstream replay
+
+Pass `seeded_outputs` to `engine.run(...)` or `engine.events(...)` to start a run with
+recorded upstream outputs already complete:
+
+```python
+from ag_ui_workflow import StepRunOutput
+
+recorded = StepRunOutput(card={"summary": "recorded"}, derived={"value": 7})
+# or: {"source": {"card": {...}, "derived": {...}}}
+result = engine.run("replay-1", seeded_outputs={"source": recorded})
+```
+
+Seeded steps satisfy dependency checks and are visible in `result.outputs` and
+`result.states` (with their cards in `param.cards`), but their nodes never execute (even
+when `REPEATABLE = True`), they are not appended to `result.new_steps`, and only their
+downstream subgraph runs. With tracing on, each seeded step emits a `seeded` trace
+event. `seeded_outputs` is only valid when starting a run; passing it for an existing
+run raises `ValueError`. `WorkflowParam.seed_outputs(...)` provides the same mechanism
+inside a leased pipeline (for example in a pool subclass).
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).

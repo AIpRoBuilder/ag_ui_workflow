@@ -13,6 +13,9 @@ StepRunInput = UserInput | bytes | bytearray | dict[str, Any] | list[Any] | None
 # Version of the host action protocol understood by this engine.
 ACTION_PROTOCOL_VERSION = 1
 
+# Version of the optional step trace protocol understood by this engine.
+TRACE_PROTOCOL_VERSION = 1
+
 
 class RequiredStepMeta(TypedDict):
     """Keys every engine step entry must provide."""
